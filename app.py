@@ -194,7 +194,7 @@ def page_dashboard(df_ml: pd.DataFrame, opt_df: pd.DataFrame | None) -> None:
         styled = (
             opt_df[present]
             .style
-            .applymap(_color_delta, subset=["price_delta_pct"] if "price_delta_pct" in present else [])
+            .map(_color_delta, subset=["price_delta_pct"] if "price_delta_pct" in present else [])
             .format({
                 "current_price_mean": "${:.2f}",
                 "optimal_price":      "${:.2f}",
