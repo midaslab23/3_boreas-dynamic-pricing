@@ -1,14 +1,31 @@
-# 🍦 Pricing ML — Optimización de Precios por Zona
+# Bóreas · Precio óptimo por zona
 
-Proyecto de ML aplicado a una heladería multi-sucursal.  
-**Objetivo:** encontrar el precio que maximiza el profit (o revenue) por producto × zona.
+¿A qué precio conviene vender cada producto en cada zona? Bóreas estima la demanda de una heladería con varias sucursales y busca el precio que maximiza la ganancia (o el ingreso, si no hay costos).
+
+**[Abrir la app](https://3boreas-dynamic-pricing-kzshukqnwt5f7dvhdatksm.streamlit.app/)**
+
+> **Los datos son sintéticos.** El proyecto muestra el método; sus precios no son recomendaciones para un negocio real.
+
+## Resultados
+
+- **Datos:** 13,200 registros diarios de 5 sucursales y 6 productos, del 1 de enero de 2025 al 16 de marzo de 2026.
+- **Modelos:** LightGBM tuvo menor error de prueba que la regresión lineal en 3 de los 6 productos. En los otros 3 ganó la regresión.
+- **Capacidad de predicción baja:** el R² de prueba del mejor modelo va de 0.02 a 0.27, según el producto.
+
+Fuente: `artifacts/model_comparison.csv` y `data/`.
+
+## Limitaciones
+
+- Con ese R², el precio óptimo es una referencia para experimentar, no una regla.
+- La elasticidad sale en 0 en las 9 combinaciones de producto y zona donde gana LightGBM; lo más probable es que se deba a que su curva de demanda avanza por escalones. Ahí no es interpretable.
+- El modelo no incluye precios de la competencia ni inventario.
 
 ---
 
 ## Estructura del proyecto
 
 ```
-pricing/
+3_boreas-dynamic-pricing/
 ├── data/                     ← Coloca aquí tus archivos sales_*.xlsx + products.xlsx
 ├── src/
 │   ├── etl.py                ← Carga y normalización de datos
