@@ -19,6 +19,7 @@ from src.features  import build_weekly_ml, get_feature_lists
 from src.models    import load_pipeline, load_summary
 from src.optimizer import load_optimization, build_price_grid_X, find_optimal_price
 from ui import diseno as ui
+from ui.cono import cono
 
 # ── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -188,7 +189,7 @@ def page_optimizer(df_ml: pd.DataFrame) -> None:
             falta = max(0.0, 1 - parte) * 100
             pie = ("Estás en el mejor precio" if falta < 0.5 else
                    f"Dejas de ganar {falta:.0f}% frente al mejor precio" if parte > 0 else "Con este precio pierdes dinero")
-            ui.cono(lleno, pie, antes, "Lleno es el mejor precio del rango, no el más alto. Vacío, el peor.")
+            cono(lleno, pie, antes, "Lleno es el mejor precio del rango, no el más alto. Vacío, el peor.")
             st.session_state["cono_antes"] = lleno
 
         # ── Interpretation ────────────────────────────────────────
