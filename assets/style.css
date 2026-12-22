@@ -1,0 +1,80 @@
+/* Bóreas · rosa neón. Para otra app cambian las variables --tono. */
+:root {
+  --tono: #FF6AC6;
+  --tono-claro: #FFB0E0;
+  --tono-tinta: #2A0419;
+  --tono-fondo: #361A2E;
+  --tono-brillo: rgba(255, 106, 198, .45);
+
+  --fondo: #10131C;
+  --tarjeta: #181C29;
+  --linea: #30374B;
+  --texto: #F6F3EC;
+  --texto-2: #B4BACB;
+  --alerta: #FF7A8F;
+}
+
+.block-container { max-width: 1200px; padding-top: 5.5rem !important; padding-bottom: 2rem !important; }
+h1 { font-weight: 700 !important; letter-spacing: -.03em !important; font-size: clamp(32px, 4.6vw, 54px) !important; line-height: 1.12 !important; }
+h2, h3 { font-weight: 600 !important; letter-spacing: -.015em !important; font-size: 23px !important; }
+
+/* Tarjetas: st.container(key="tarjeta_loquesea") */
+[class*="st-key-tarjeta"] { background: var(--tarjeta); border-radius: 18px; padding: 26px; }
+
+/* Botones */
+[data-testid="stBaseButton-primary"] {
+  background: linear-gradient(180deg, var(--tono-claro) 0%, var(--tono) 100%);
+  color: var(--tono-tinta); border: 0; min-height: 48px; box-shadow: 0 0 22px var(--tono-brillo);
+}
+[data-testid="stBaseButton-primary"]:hover, [data-testid="stBaseButton-primary"]:focus-visible { color: var(--tono-tinta); box-shadow: 0 0 34px var(--tono-brillo); }
+[data-testid="stBaseButton-primary"] p { font-weight: 600; }
+[data-testid="stBaseButton-secondary"] { min-height: 48px; border-color: var(--tono); }
+
+/* Producto y zona: el elegido va lleno */
+button[data-variant="pills"] { min-height: 44px; padding: 0 18px; }
+button[data-variant="pills"][aria-checked="true"] { background: var(--tono) !important; color: var(--tono-tinta) !important; border-color: var(--tono) !important; }
+button[data-variant="pills"][aria-checked="true"] p { font-weight: 600; }
+
+/* Métricas */
+[data-testid="stMetricValue"] { font-weight: 600; letter-spacing: -.02em; }
+[data-testid="stMetricLabel"] { color: var(--texto-2); }
+[data-testid="stMetricLabel"] p { white-space: normal; }
+
+/* Piezas de ui/diseno.py */
+.b-titulo { display: flex; align-items: center; gap: 16px; font-size: 23px; font-weight: 600; line-height: 1.3; letter-spacing: -.015em; }
+.b-titulo img { flex: none; width: 52px; height: 52px; filter: drop-shadow(0 0 5px var(--tono-brillo)); }
+.b-cifra { font-weight: 700; font-size: clamp(52px, 6.4vw, 76px); letter-spacing: -.03em; line-height: 1.05; color: var(--tono-claro); text-shadow: 0 0 28px var(--tono-brillo); }
+.b-nota { color: var(--texto-2); font-weight: 300; font-size: 16px; line-height: 1.55; max-width: 46em; }
+.b-nota.alerta { color: var(--alerta); font-weight: 400; }
+.b-datos { display: flex; flex-wrap: wrap; gap: 16px 44px; }
+.b-datos b { display: block; font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
+.b-datos span { color: var(--texto-2); font-weight: 300; font-size: 15px; }
+.b-cono { text-align: center; }
+.b-cono img { width: min(100%, 270px); overflow: visible; }
+.b-ganador { border-top: 1px solid var(--linea); padding: 14px 0; display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 2fr); gap: 4px 20px; }
+.b-ganador b { font-weight: 600; }
+.b-ganador .gb { color: var(--tono-claro); font-weight: 600; }
+.b-ganador .detalle { color: var(--texto-2); font-weight: 300; font-variant-numeric: tabular-nums; }
+.b-leyenda { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 15px; }
+.b-leyenda span { display: inline-flex; align-items: center; gap: 8px; }
+.b-leyenda i { width: 18px; height: 4px; border-radius: 4px; }
+.b-pie { border-top: 1px solid var(--linea); margin-top: 28px; padding: 20px 0 8px; color: var(--texto-2); font-weight: 300; font-size: 14px; line-height: 1.6; }
+.b-pie a { color: var(--tono-claro); }
+/* En el celular Streamlit esconde el menú de arriba: se repite como fila visible. */
+.st-key-menu_movil { display: none; }
+@media (max-width: 768px) {
+  .st-key-menu_movil { display: flex; margin-bottom: -4px; }
+  .st-key-menu_movil a { min-height: 44px; padding: 0 12px; border-radius: 999px; }
+  .st-key-menu_movil a > :has([data-testid="stIconMaterial"]) { display: none; }
+  .st-key-menu_movil a[aria-current="page"] { background: var(--tono-fondo); }
+}
+@media (max-width: 640px) {
+  .block-container { padding-top: 4.5rem !important; }
+  /* Las cifras cortas van de dos en dos */
+  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]) { gap: 14px 12px; }
+  [data-testid="stColumn"]:has(> div [data-testid="stMetric"]) { min-width: calc(50% - 12px) !important; flex: 1 1 calc(50% - 12px) !important; }
+  [data-testid="stMetricValue"] { font-size: 24px; }
+  [class*="st-key-tarjeta"] { padding: 20px 16px; }
+  .b-ganador { grid-template-columns: 1fr 1fr; }
+  .b-ganador .detalle { grid-column: 1 / -1; }
+}

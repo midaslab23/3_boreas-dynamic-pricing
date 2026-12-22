@@ -1,0 +1,12 @@
+[theme]
+base = "dark"
+primaryColor = "#FF6AC6"
+backgroundColor = "#10131C"
+secondaryBackgroundColor = "#181C29"
+textColor = "#F6F3EC"
+linkColor = "#FFB0E0"
+borderColor = "#30374B"
+font = "Lexend:https://fonts.googleapis.com/css2?family=Lexend:wght@300;400;500;600;700&display=swap, sans-serif"
+baseRadius = "12px"
+buttonRadius = "full"
+showWidgetBorder = true

@@ -1,6 +1,6 @@
 # app.py
 """
-Streamlit Pricing Dashboard
+Bóreas · Precio óptimo por zona
 Ejecutar: streamlit run app.py
 """
 import sys
@@ -12,47 +12,27 @@ sys.path.insert(0, str(Path(__file__).parent))
 import numpy as np
 import pandas as pd
 import streamlit as st
-import matplotlib.pyplot as plt
 
+from src import viz
 from src.etl       import load_sales, load_masters, build_canonical
 from src.features  import build_weekly_ml, get_feature_lists
-from src.models    import train_all_products, load_pipeline, load_summary
-from src.optimizer import (
-    optimize_all, load_optimization,
-    build_price_grid_X, find_optimal_price, compute_elasticity,
-)
-from src.viz import (
-    plot_demand_and_objective, plot_model_comparison,
-    plot_elasticity_heatmap, plot_price_delta_heatmap, plot_sales_overview,
-)
+from src.models    import load_pipeline, load_summary
+from src.optimizer import load_optimization, build_price_grid_X, find_optimal_price
+from ui import diseno as ui
 
 # ── Page config ──────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="Pricing Optimizer | Heladería",
-    page_icon="🍦",
+    page_title="Bóreas | Precio óptimo",
+    page_icon="assets/iconos/helado.svg",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
 ARTIFACTS = Path("artifacts")
 DATA_PATH = Path("data")
 
-# ── Custom CSS ────────────────────────────────────────────────────────────────
-st.markdown("""
-<style>
-    .metric-card {
-        background: #F0F9FF;
-        border-left: 4px solid #2563EB;
-        border-radius: 6px;
-        padding: 12px 16px;
-        margin-bottom: 8px;
-    }
-    .metric-card-green  { border-left-color: #16A34A; background: #F0FDF4; }
-    .metric-card-red    { border-left-color: #DC2626; background: #FFF1F2; }
-    .metric-card-yellow { border-left-color: #D97706; background: #FFFBEB; }
-    .section-title { font-size: 1.1rem; font-weight: 600; color: #1E3A5F; margin: 0.5rem 0; }
-</style>
-""", unsafe_allow_html=True)
+
+def grafica(g) -> None:
+    st.altair_chart(g, width="stretch")
 
 
 # ── Cached data loaders ───────────────────────────────────────────────────────
@@ -101,34 +81,173 @@ def get_opt_df() -> pd.DataFrame | None:
     return load_optimization(ARTIFACTS)
 
 
-# ── Sidebar navigation ────────────────────────────────────────────────────────
-def sidebar() -> str:
-    st.sidebar.image("https://img.icons8.com/emoji/96/ice-cream-emoji.png", width=80)
-    st.sidebar.title("🍦 Pricing ML")
-    st.sidebar.markdown("---")
-    page = st.sidebar.radio(
-        "Navegar a",
-        ["🏠 Dashboard", "🔍 Optimizador de Precio", "🗂️ Explorador de Datos", "📊 Comparación de Modelos"],
-        label_visibility="collapsed",
+# ════════════════════════════════════════════════════════════════════════════
+#  PRECIO: optimizador interactivo
+# ════════════════════════════════════════════════════════════════════════════
+def page_optimizer(df_ml: pd.DataFrame) -> None:
+    num_features, cat_features = get_feature_lists(df_ml)
+    products = sorted(df_ml["product_code"].dropna().unique())
+    zones    = sorted(df_ml["zone"].dropna().unique())
+
+    # ── Producto y zona ───────────────────────────────────────────
+    encabezado = st.container()
+    col_prod, col_zona = st.columns([3, 1])
+    with col_prod:
+        product = st.pills("Producto", products, format_func=ui.nombre, required=True, wrap=True, key="precio_prod",
+                           default="hel_vain" if "hel_vain" in products else products[0])
+    with col_zona:
+        zone = st.pills("Zona", zones, default=zones[-1], required=True, wrap=True, key="precio_zona")
+    encabezado.title(f"¿A cuánto vendo {ui.con_articulo(product)}?")
+
+    pipe = load_pipeline(product, ARTIFACTS)
+    if pipe is None:
+        st.warning("No hay modelo entrenado para este producto. Ejecuta el pipeline primero.")
+        return
+
+    principal = st.container()
+
+    # ── Rango y costo ─────────────────────────────────────────────
+    prod_prices = df_ml.loc[df_ml["product_code"] == product, "unit_price_mean"].dropna()
+    pmin  = float(prod_prices.min() * 0.85)
+    pmax  = float(prod_prices.max() * 1.25)
+    default_cost = None
+    if "unit_cost" in df_ml.columns:
+        uc = df_ml.loc[df_ml["product_code"] == product, "unit_cost"].dropna()
+        default_cost = float(uc.mean()) if not uc.empty else None
+    with st.expander("Cambiar el costo o el rango de precios", icon=":material/tune:"):
+        c1, c2 = st.columns(2, gap="large")
+        with c1:
+            unit_cost = st.number_input(
+                "Costo unitario ($)",
+                min_value=0.0, max_value=500.0,
+                value=float(round(default_cost, 2)) if default_cost else 0.0,
+                step=0.5,
+                help="Opcional. Si lo dejas en 0, se maximiza el ingreso en lugar de la ganancia.",
+            )
+        with c2:
+            p_range = st.slider(
+                "Rango de precios a explorar ($)",
+                min_value=float(round(pmin, 1)),
+                max_value=float(round(pmax, 1)),
+                value=(float(round(pmin, 1)), float(round(pmax, 1))),
+                step=0.5,
+            )
+    if unit_cost == 0.0:
+        unit_cost = None
+
+    # ── Compute ───────────────────────────────────────────────────
+    p_grid = np.linspace(p_range[0], p_range[1], 200)
+    try:
+        Xgrid  = build_price_grid_X(df_ml, product, zone, p_grid, num_features, cat_features)
+        q_pred = pipe.predict(Xgrid)
+        q_pred = np.clip(q_pred, 0, None)
+        opt    = find_optimal_price(p_grid, q_pred, unit_cost)
+    except Exception as e:
+        st.error(f"Error al predecir: {e}")
+        return
+
+    current_mean = float(
+        df_ml.loc[(df_ml["product_code"] == product) & (df_ml["zone"] == zone), "unit_price_mean"].mean()
     )
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("""
-**Elaborado por:**<br>
-**Diego Eduardo Enríquez Hernández**<br><br>
-<a href="https://www.linkedin.com/in/diegoeduardoenriquezhernandez/" target="_blank">
-    <img src="https://cdn-icons-png.flaticon.com/512/174/174857.png" width="26" style="vertical-align:middle"/>
-    &nbsp; Ver perfil en LinkedIn
-</a><br><br>
-**Economics · ML/Data Science · Finance**
-""", unsafe_allow_html=True)
-    return page
+    e_val = opt["elasticity_at_optimum"]
+    objetivo = ui.objetivo(opt["objective_label"])
+    # Curva plana y óptimo en la orilla: el modelo no distingue entre precios.
+    sin_respuesta = e_val is not None and abs(e_val) < 0.01 and opt["optimal_idx"] == len(p_grid) - 1
+
+    # ── Prueba un precio (solo lee la curva ya calculada) ─────────
+    lo, hi = float(p_grid[0]), float(p_grid[-1])
+    clave = f"prueba_{product}_{zone}"
+    en_rango = lambda p: float(min(hi, max(lo, p)))
+    st.session_state[clave] = en_rango(st.session_state.get(clave, current_mean))
+
+    def usar(precio: float) -> None:
+        st.session_state[clave] = en_rango(precio)
+
+    with principal, st.container(key="tarjeta_precio"):
+        col_cono, col_datos = st.columns([1, 2], gap="large", vertical_alignment="center")
+        with col_datos:
+            zona_cifra = st.container()
+            precio = st.slider("Prueba un precio", min_value=lo, max_value=hi, step=0.01, format="$%.2f",
+                               key=clave, label_visibility="collapsed")
+            cantidad = float(np.interp(precio, p_grid, q_pred))
+            valor    = float(np.interp(precio, p_grid, opt["objective_curve"]))
+            with zona_cifra:
+                ui.cifra("Prueba un precio", f"${precio:,.2f}")
+            ui.datos([(f"${valor:,.0f}", f"{objetivo} por tienda a la semana"), (f"{cantidad:,.0f}", "Piezas vendidas")])
+            with st.container(horizontal=True):
+                st.button(f"{'Tope explorado' if sin_respuesta else 'Precio óptimo'}: ${opt['optimal_price']:.2f}",
+                          type="primary", on_click=usar, args=(opt["optimal_price"],))
+                st.button(f"Precio actual: ${current_mean:.2f}", on_click=usar, args=(current_mean,))
+        with col_cono:
+            lleno = valor / opt["max_objective"] if opt["max_objective"] > 0 else 0.0
+            antes = st.session_state.get("cono_antes", 0.0)
+            ui.cono(lleno, f"{int(min(1.0, max(0.0, lleno)) * 100 + 1e-6)}% de {'la ganancia' if objetivo == 'Ganancia' else 'el ingreso'} posible", antes)
+            st.session_state["cono_antes"] = lleno
+
+        # ── Interpretation ────────────────────────────────────────
+        if sin_respuesta:
+            ui.nota("Fuera de los precios que ya se han cobrado, el modelo deja las ventas fijas aunque suba el precio, "
+                    "así que siempre empuja al tope del rango. Aquí conviene probar precios reales antes de decidir.", alerta=True)
+        elif e_val is not None:
+            if e_val < -1:
+                ui.nota(f"Elasticidad = {e_val:.2f}: la demanda en esta zona es elástica. Un aumento de 1% en precio "
+                        f"reduce las ventas en {abs(e_val):.1f}%. Podría considerarse bajar el precio para crecer en volumen.")
+            elif e_val > -1:
+                ui.nota(f"Elasticidad = {e_val:.2f}: la demanda es inelástica. Los clientes en {zone} son poco sensibles "
+                        "al precio. Existe margen para subir sin perder mucho volumen.")
+
+    # ── Result metrics ────────────────────────────────────────────
+    with st.container(key="tarjeta_resultado"):
+        ui.titulo("precio", f"{objetivo} según el precio")
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Precio actual promedio", f"${current_mean:.2f}")
+        m2.metric("Precio óptimo",          f"${opt['optimal_price']:.2f}",
+                  delta=f"{(opt['optimal_price']/current_mean - 1)*100:+.1f}%", delta_color="off")
+        m3.metric("Cantidad estimada",      f"{opt['optimal_qty']:.0f}")
+        m4.metric(f"{objetivo} máxim{'a' if objetivo == 'Ganancia' else 'o'}", f"${opt['max_objective']:,.0f}")
+        e_label = (
+            "Elástico (sensible)" if e_val is not None and e_val < -1
+            else "Inelástico" if e_val is not None
+            else "—"
+        )
+        m5.metric("Elasticidad en óptimo", f"{e_val:.3f}" if e_val else "—", delta=e_label,
+                  delta_color="off", delta_arrow="off")
+
+        visto = df_ml.loc[(df_ml["product_code"] == product) & (df_ml["zone"] == zone), "unit_price_mean"]
+        grafica(viz.plot_objective(
+            p_grid, opt["objective_curve"], opt["optimal_idx"], objetivo,
+            (float(visto.min()), float(visto.max())), precio, valor, current_mean,
+        ))
+        ui.nota(f"El punto blanco es el óptimo y el rosa, tu precio. La línea punteada marca el precio actual y la franja, "
+                f"los precios que sí se han cobrado (${visto.min():.2f} a ${visto.max():.2f}); fuera de ella, el modelo extrapola.")
+
+    c1, c2 = st.columns(2)
+    with c1, st.container(key="tarjeta_demanda"):
+        st.subheader("Demanda estimada")
+        grafica(viz.plot_demand(p_grid, q_pred, opt["optimal_idx"], current_mean))
+        ui.nota("Piezas por tienda a la semana.")
+    with c2, st.container(key="tarjeta_elasticidad"):
+        st.subheader("Elasticidad del precio")
+        grafica(viz.plot_elasticity(p_grid, opt["elasticity_curve"], opt["optimal_idx"]))
+        ui.nota("Debajo de la línea punteada (−1), la demanda es sensible al precio.")
+
+    # ── Raw data table ────────────────────────────────────────────
+    with st.expander("Ver tabla de datos (precio, demanda y objetivo)", icon=":material/table:"):
+        step = max(1, len(p_grid) // 40)
+        tbl = pd.DataFrame({
+            "Precio ($)":        p_grid[::step].round(2),
+            "Cantidad estimada": q_pred[::step].round(1),
+            objetivo:            opt["objective_curve"][::step].round(2),
+            "Elasticidad":       opt["elasticity_curve"][::step].round(3),
+        })
+        st.dataframe(tbl)
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  PAGE 1: Dashboard
+#  RESUMEN
 # ════════════════════════════════════════════════════════════════════════════
 def page_dashboard(df_ml: pd.DataFrame, opt_df: pd.DataFrame | None) -> None:
-    st.title("🏠 Heladería Dashboard Principal")
+    st.title("Así va la heladería")
 
     # ── Compute financials ────────────────────────────────────────
     total_rev   = df_ml["revenue"].sum()
@@ -148,236 +267,285 @@ def page_dashboard(df_ml: pd.DataFrame, opt_df: pd.DataFrame | None) -> None:
     else:
         total_cost = total_profit = margin_pct = None
 
-    # ── KPI row 1: financials ─────────────────────────────────────
-    if has_cost:
+    with st.container(key="tarjeta_kpi"):
+        # ── KPI row 1: financials ─────────────────────────────────
+        if has_cost:
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Ingreso total",   f"${total_rev:,.0f}")
+            c2.metric("Costo total",     f"${total_cost:,.0f}")
+            c3.metric("Ganancia total",  f"${total_profit:,.0f}")
+            c4.metric("Margen bruto",    f"{margin_pct:.1f}%")
+        else:
+            c1, c2 = st.columns(2)
+            c1.metric("Ingreso total",    f"${total_rev:,.0f}")
+            c2.metric("Unidades totales", f"{total_units:,}")
+            st.caption("Agrega `unit_cost` en `products.xlsx` para ver ganancia y margen.")
+
+        # ── KPI row 2: operacionales ──────────────────────────────
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("💰 Revenue total",     f"${total_rev:,.0f}")
-        c2.metric("💸 Costo total",       f"${total_cost:,.0f}")
-        c3.metric("📈 Profit total",      f"${total_profit:,.0f}")
-        c4.metric("🎯 Margen bruto",      f"{margin_pct:.1f}%")
-    else:
-        c1, c2 = st.columns(2)
-        c1.metric("💰 Revenue total",     f"${total_rev:,.0f}")
-        c2.metric("📦 Unidades totales",  f"{total_units:,}")
-        st.caption("💡 Agrega `unit_cost` en `products.xlsx` para ver profit y margen.")
+        c1.metric("Unidades totales",  f"{total_units:,}")
+        c2.metric("Precio promedio",   f"${df_ml['unit_price_mean'].mean():.2f}")
+        c3.metric("Productos",         n_products)
+        c4.metric("Tiendas",           n_stores)
 
-    # ── KPI row 2: operacionales ──────────────────────────────────
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("📦 Unidades totales",  f"{total_units:,}")
-    c2.metric("💲 Precio prom.",      f"${df_ml['unit_price_mean'].mean():.2f}")
-    c3.metric("🛒 Productos",         n_products)
-    c4.metric("🏪 Tiendas",           n_stores)
-
-    st.markdown("---")
-
-    # ── Sales overview chart ──────────────────────────────────────
-    fig, _ = plot_sales_overview(df_ml)
-    st.pyplot(fig, use_container_width=True)
-    plt.close(fig)
+    # ── Sales overview ────────────────────────────────────────────
+    agg, tendencia = viz.overview_data(df_ml)
+    with st.container(key="tarjeta_zonas"):
+        ui.titulo("ventas", "Unidades por producto y zona")
+        ui.leyenda(viz.colores(sorted(agg["zone"].unique())))
+        grafica(viz.plot_units_by_zone(agg))
+    with st.container(key="tarjeta_tendencia"):
+        ui.titulo("helado", "Tendencia de los tres más vendidos")
+        orden = list(tendencia["grupo"].unique())
+        ui.leyenda(viz.colores(orden))
+        grafica(viz.plot_series(tendencia, "units", "Unidades", orden=orden))
+        ui.nota("Unidades por semana, media móvil de cuatro semanas.")
 
     # ── Optimization summary table ────────────────────────────────
     if opt_df is not None:
-        st.markdown("---")
-        st.subheader("📋 Resumen de precios óptimos")
+        with st.container(key="tarjeta_optimos"):
+            ui.titulo("precio", "Precios óptimos por producto y zona")
 
-        def _color_delta(val):
-            if pd.isna(val):
-                return ""
-            color = "#16A34A" if val > 0 else "#DC2626"
-            return f"color: {color}; font-weight: bold"
+            def _color_delta(val):
+                if pd.isna(val):
+                    return ""
+                color = "#B7F542" if val > 0 else "#FF7A8F"
+                return f"color: {color}; font-weight: bold"
 
-        display_cols = [
-            "product", "zone", "current_price_mean", "optimal_price",
-            "price_delta_pct", "elasticity", "objective_label",
-        ]
-        present = [c for c in display_cols if c in opt_df.columns]
-        styled = (
-            opt_df[present]
-            .style
-            .map(_color_delta, subset=["price_delta_pct"] if "price_delta_pct" in present else [])
-            .format({
-                "current_price_mean": "${:.2f}",
-                "optimal_price":      "${:.2f}",
-                "price_delta_pct":    "{:+.1f}%",
-                "elasticity":         "{:.3f}",
-            }, na_rep="—")
-        )
-        st.dataframe(styled, use_container_width=True, height=320)
+            display_cols = [
+                "product", "zone", "current_price_mean", "optimal_price",
+                "price_delta_pct", "elasticity", "objective_label",
+            ]
+            present = [c for c in display_cols if c in opt_df.columns]
+            tabla = opt_df[present].assign(
+                product=opt_df["product"].map(ui.nombre),
+                objective_label=opt_df["objective_label"].map(ui.objetivo),
+            )
+            styled = (
+                tabla
+                .style
+                .map(_color_delta, subset=["price_delta_pct"] if "price_delta_pct" in present else [])
+                .format({
+                    "current_price_mean": "${:.2f}",
+                    "optimal_price":      "${:.2f}",
+                    "price_delta_pct":    "{:+.1f}%",
+                    "elasticity":         "{:.3f}",
+                }, na_rep="—")
+            )
+            st.dataframe(styled, height=320, hide_index=True, column_config={
+                "product": "Producto", "zone": "Zona", "current_price_mean": "Precio actual",
+                "optimal_price": "Precio óptimo", "price_delta_pct": "Cambio",
+                "elasticity": "Elasticidad", "objective_label": "Se maximiza",
+            })
 
-        col1, col2 = st.columns(2)
-        with col1:
-            st.subheader("🌡️ Mapa de elasticidad")
-            fig2, _ = plot_elasticity_heatmap(opt_df)
-            st.pyplot(fig2, use_container_width=True)
-            plt.close(fig2)
-        with col2:
-            st.subheader("💡 Ajuste recomendado de precio (%)")
-            fig3, _ = plot_price_delta_heatmap(opt_df)
-            if fig3:
-                st.pyplot(fig3, use_container_width=True)
-                plt.close(fig3)
+        with st.container(key="tarjeta_mapa_elasticidad"):
+            ui.titulo("mapa", "Mapa de elasticidad")
+            grafica(viz.plot_elasticity_heatmap(opt_df))
+            ui.nota("Más rosa es más sensible al precio. Menor que −1 es elástico; mayor que −1, inelástico.")
+        ajuste = viz.plot_price_delta_heatmap(opt_df)
+        if ajuste is not None:
+            with st.container(key="tarjeta_mapa_ajuste"):
+                ui.titulo("mapa", "Ajuste recomendado de precio (%)")
+                grafica(ajuste)
+                ui.nota("Verde es subir y rojo es bajar.")
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  PAGE 2: Price Optimizer (interactive)
+#  VENTAS: explorador de datos
 # ════════════════════════════════════════════════════════════════════════════
-def page_optimizer(df_ml: pd.DataFrame) -> None:
-    st.title("🔍 Optimizador de Precio")
-    st.markdown("Selecciona un producto y zona para ver la curva de demanda, ingreso/profit óptimo y elasticidad en tiempo real.")
+def page_explorer(df_ml: pd.DataFrame) -> None:
+    st.title("¿Qué se vende, dónde y cuándo?")
 
-    num_features, cat_features = get_feature_lists(df_ml)
-    products = sorted(df_ml["product_code"].dropna().unique())
-    zones    = sorted(df_ml["zone"].dropna().unique())
+    # ── Filtros ───────────────────────────────────────────────────
+    all_zones    = sorted(df_ml["zone"].dropna().unique())
+    all_stores   = sorted(df_ml["store_code"].dropna().unique())
+    all_products = sorted(df_ml["product_code"].dropna().unique())
+    min_date = df_ml["date"].min().date()
+    max_date = df_ml["date"].max().date()
+    with st.expander("Filtrar por producto, zona, tienda o período", icon=":material/filter_list:"):
+        c1, c2 = st.columns(2)
+        with c1:
+            sel_products = st.multiselect("Producto", all_products, default=all_products, format_func=ui.nombre)
+            sel_zones    = st.multiselect("Zona",     all_zones,    default=all_zones)
+        with c2:
+            sel_stores   = st.multiselect("Tienda",   all_stores,   default=all_stores)
+            date_range = st.date_input("Período", value=(min_date, max_date),
+                                       min_value=min_date, max_value=max_date, format="DD/MM/YYYY")
 
-    # ── Controls ──────────────────────────────────────────────────
-    col_ctrl1, col_ctrl2, col_ctrl3 = st.columns([2, 2, 2])
-    with col_ctrl1:
-        product = st.selectbox("🛒 Producto", products)
-    with col_ctrl2:
-        zone    = st.selectbox("📍 Zona", zones)
-    with col_ctrl3:
-        pipe = load_pipeline(product, ARTIFACTS)
-        if pipe is None:
-            st.warning("⚠️ No hay modelo entrenado para este producto. Ejecuta el pipeline primero.")
-            return
-        st.success(f"✅ Modelo cargado")
+    # ── Apply filters ─────────────────────────────────────────────
+    df = df_ml.copy()
+    if sel_zones:
+        df = df[df["zone"].isin(sel_zones)]
+    if sel_stores:
+        df = df[df["store_code"].isin(sel_stores)]
+    if sel_products:
+        df = df[df["product_code"].isin(sel_products)]
+    if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
+        df = df[(df["date"] >= pd.Timestamp(date_range[0])) &
+                (df["date"] <= pd.Timestamp(date_range[1]))]
 
-    # price range slider
-    prod_prices = df_ml.loc[df_ml["product_code"] == product, "unit_price_mean"].dropna()
-    pmin  = float(prod_prices.min() * 0.85)
-    pmax  = float(prod_prices.max() * 1.25)
-    p_range = st.slider(
-        "Rango de precios a explorar ($)",
-        min_value=float(round(pmin, 1)),
-        max_value=float(round(pmax, 1)),
-        value=(float(round(pmin, 1)), float(round(pmax, 1))),
-        step=0.5,
-    )
-
-    # unit cost input
-    default_cost = None
-    if "unit_cost" in df_ml.columns:
-        uc = df_ml.loc[df_ml["product_code"] == product, "unit_cost"].dropna()
-        default_cost = float(uc.mean()) if not uc.empty else None
-    unit_cost = st.number_input(
-        "💲 Costo unitario ($)  — opcional, si no se captura se maximiza revenue",
-        min_value=0.0, max_value=500.0,
-        value=float(round(default_cost, 2)) if default_cost else 0.0,
-        step=0.5,
-    )
-    if unit_cost == 0.0:
-        unit_cost = None
-
-    # ── Compute ───────────────────────────────────────────────────
-    p_grid = np.linspace(p_range[0], p_range[1], 200)
-    try:
-        Xgrid  = build_price_grid_X(df_ml, product, zone, p_grid, num_features, cat_features)
-        q_pred = pipe.predict(Xgrid)
-        q_pred = np.clip(q_pred, 0, None)
-        opt    = find_optimal_price(p_grid, q_pred, unit_cost)
-    except Exception as e:
-        st.error(f"Error al predecir: {e}")
+    if df.empty:
+        st.warning("No hay datos con los filtros seleccionados.")
         return
 
-    current_mean = float(
-        df_ml.loc[(df_ml["product_code"] == product) & (df_ml["zone"] == zone), "unit_price_mean"].mean()
-    )
+    # ── KPIs filtrados ────────────────────────────────────────────
+    with st.container(key="tarjeta_filtrado"):
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Ingreso",         f"${df['revenue'].sum():,.0f}")
+        c2.metric("Unidades",        f"{int(df['units'].sum()):,}")
+        c3.metric("Precio promedio", f"${df['unit_price_mean'].mean():.2f}")
+        c4.metric("Semanas",         f"{df['date'].nunique()}")
 
-    # ── Result metrics ────────────────────────────────────────────
-    st.markdown("---")
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("💰 Precio actual promedio",  f"${current_mean:.2f}")
-    m2.metric("🎯 Precio óptimo",          f"${opt['optimal_price']:.2f}",
-              delta=f"{(opt['optimal_price']/current_mean - 1)*100:+.1f}%")
-    m3.metric("📦 Cantidad estimada",      f"{opt['optimal_qty']:.0f}")
-    m4.metric(f"📈 {opt['objective_label']} máx.", f"${opt['max_objective']:,.0f}")
-    e_val = opt["elasticity_at_optimum"]
-    e_label = (
-        "🔴 Elástico (sensible)" if e_val is not None and e_val < -1
-        else "🟡 Inelástico" if e_val is not None
-        else "—"
-    )
-    m5.metric("⚡ Elasticidad en óptimo", f"{e_val:.3f}" if e_val else "—", delta=e_label, delta_color="off")
+    tab1, tab2, tab3, tab4 = st.tabs(["Series de tiempo", "Comparativas", "Temperatura", "Datos crudos"])
 
-    # ── Interpretation ────────────────────────────────────────────
-    if e_val is not None:
-        if e_val < -1:
-            st.info(f"📊 **Elasticidad = {e_val:.2f}**: La demanda en esta zona es **elástica** — un aumento de 1% en precio reduce las ventas en {abs(e_val):.1f}%. Podría considerarse bajar el precio para crecer en volumen.")
-        elif e_val > -1:
-            st.info(f"📊 **Elasticidad = {e_val:.2f}**: La demanda es **inelástica** — los clientes en {zone} son poco sensibles al precio. Existe margen para subir sin perder mucho volumen.")
+    # ── TAB 1: Time series ────────────────────────────────────────
+    with tab1:
+        ts_group = st.segmented_control("Agrupar por", ["producto", "tienda", "zona"], key="ts_group",
+                                        default="producto", required=True, format_func=str.capitalize)
+        group_col = {"producto": "product_code", "tienda": "store_code", "zona": "zone"}[ts_group]
 
-    # ── Charts ────────────────────────────────────────────────────
-    fig, _ = plot_demand_and_objective(
-        p_grid=p_grid,
-        q_pred=q_pred,
-        objective=opt["objective_curve"],
-        optimal_idx=opt["optimal_idx"],
-        elasticity=opt["elasticity_curve"],
-        product=product,
-        zone=zone,
-        obj_label=opt["objective_label"],
-        current_price=current_mean,
-    )
-    st.pyplot(fig, use_container_width=True)
-    plt.close(fig)
+        ts_data = df.groupby(["date", group_col])["units"].sum().reset_index()
+        series = viz.colores(sorted(ts_data[group_col].map(ui.nombre).unique()))
+        with st.container(key="tarjeta_semanal"):
+            ui.titulo("ventas", "Unidades vendidas por semana")
+            ui.leyenda(series)
+            grafica(viz.plot_series(ts_data.assign(grupo=ts_data[group_col].map(ui.nombre)), "units", "Unidades"))
 
-    # ── Raw data table ────────────────────────────────────────────
-    with st.expander("🔢 Ver tabla de datos (precio → demanda → objetivo)"):
-        step = max(1, len(p_grid) // 40)
-        tbl = pd.DataFrame({
-            "Precio ($)":        p_grid[::step].round(2),
-            "Cantidad estimada": q_pred[::step].round(1),
-            opt["objective_label"]: opt["objective_curve"][::step].round(2),
-            "Elasticidad":       opt["elasticity_curve"][::step].round(3),
-        })
-        st.dataframe(tbl, use_container_width=True)
+        # precio promedio semanal
+        price_data = df.groupby(["date", group_col])["unit_price_mean"].mean().reset_index()
+        with st.container(key="tarjeta_precio_semanal"):
+            ui.titulo("precio", "Precio promedio semanal")
+            ui.leyenda(series)
+            grafica(viz.plot_series(price_data.assign(grupo=price_data[group_col].map(ui.nombre)),
+                                    "unit_price_mean", "Precio", "$,.0f", 280))
+
+    # ── TAB 2: Comparativas ───────────────────────────────────────
+    with tab2:
+        with st.container(key="tarjeta_prod_zona"):
+            ui.titulo("helado", "Unidades por producto y zona")
+            ui.leyenda(viz.colores(sorted(df["zone"].unique())))
+            grafica(viz.plot_units_by_zone(df.groupby(["product_code", "zone"])["units"].sum().reset_index()))
+
+        with st.container(key="tarjeta_tiendas"):
+            ui.titulo("ventas", "Ingreso por tienda")
+            grafica(viz.plot_store_revenue(df.groupby("store_code")["revenue"].sum().sort_values(ascending=True)))
+
+        day_names = viz.DIAS
+        df2 = df.copy()
+        df2["dow"] = pd.to_datetime(df2["date"]).dt.weekday
+        hm_data = (
+            df2.groupby(["dow", "product_code"])["units"]
+            .mean().unstack(fill_value=0)
+            .reindex(range(7))
+        )
+        hm_data.index = day_names
+        with st.container(key="tarjeta_dias"):
+            ui.titulo("mapa", "Promedio de unidades por día de la semana")
+            if df2["dow"].nunique() > 1:
+                ui.leyenda(viz.colores(sorted(ui.nombre(c) for c in hm_data.columns)))
+                grafica(viz.plot_weekday(hm_data))
+            else:
+                ui.nota("Los registros están agrupados por semana y todos caen en lunes, así que todavía no se puede "
+                        "comparar entre días. Haría falta conservar el dato diario.")
+
+    # ── TAB 3: Temperatura ────────────────────────────────────────
+    with tab3:
+        if "temperatura" not in df.columns:
+            st.info("No hay columna de temperatura en los datos.")
+        else:
+            prod_t = st.selectbox("Producto", sel_products or all_products, key="prod_temp", format_func=ui.nombre)
+            sub_t  = df[df["product_code"] == prod_t]
+
+            with st.container(key="tarjeta_temperatura"):
+                ui.titulo("temperatura", "Unidades vendidas según la temperatura")
+                grafica(viz.plot_temp_scatter(sub_t))
+
+            # temperatura media mensual
+            sub_t2 = sub_t.copy()
+            sub_t2["month"] = pd.to_datetime(sub_t2["date"]).dt.month
+            monthly = sub_t2.groupby("month").agg(
+                temp=("temperatura", "mean"), units=("units", "mean")
+            ).reset_index()
+            c1, c2 = st.columns(2)
+            with c1, st.container(key="tarjeta_mes_unidades"):
+                st.subheader("Unidades promedio por mes")
+                grafica(viz.plot_seasonality(monthly, "units", ".2~s", viz.TONO))
+            with c2, st.container(key="tarjeta_mes_temp"):
+                st.subheader("Temperatura promedio por mes (°C)")
+                grafica(viz.plot_seasonality(monthly, "temp", ".0f", "#FF9A5A"))
+
+            # correlación por zona
+            corr_rows = []
+            for z in sub_t["zone"].dropna().unique():
+                zd = sub_t[sub_t["zone"] == z]
+                if len(zd) > 5:
+                    r = zd[["temperatura", "units"]].corr().iloc[0, 1]
+                    corr_rows.append({"Zona": z, "Correlación (r)": round(r, 3),
+                                      "Interpretación": "Alta" if abs(r) > 0.5 else "Moderada" if abs(r) > 0.3 else "Baja"})
+            if corr_rows:
+                st.subheader("Correlación entre temperatura y ventas, por zona")
+                st.dataframe(pd.DataFrame(corr_rows), hide_index=True)
+
+    # ── TAB 4: Raw data ───────────────────────────────────────────
+    with tab4:
+        st.subheader(f"{len(df):,} registros semanales con estos filtros")
+        st.dataframe(
+            df.sort_values("date", ascending=False).reset_index(drop=True),
+            height=400,
+        )
+        csv = df.to_csv(index=False).encode("utf-8")
+        st.download_button("Descargar CSV", csv, "datos_filtrados.csv", "text/csv", icon=":material/download:")
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  PAGE 3: Model Comparison + ML Insights
+#  MODELOS: comparación y cómo deciden
 # ════════════════════════════════════════════════════════════════════════════
 def page_model_comparison(summary: pd.DataFrame, df_ml: pd.DataFrame | None = None) -> None:
-    st.title("📊 Comparación de Modelos y ML Insights")
-    st.markdown("Regresión Lineal vs LightGBM — si el modelo complejo no le gana al lineal, no sirve de extra.")
+    st.title("¿Qué modelo acierta más?")
+    ui.nota("Regresión lineal contra LightGBM. Si el modelo complejo no le gana al lineal, no sirve de extra.")
 
-    tab1, tab2, tab3 = st.tabs(["🏆 Comparación de métricas", "🌳 Cómo decide LightGBM", "📉 Regresión lineal vs ML"])
+    tab1, tab2, tab3 = st.tabs(["Comparación de métricas", "Cómo decide LightGBM", "Regresión lineal vs ML"])
 
     # ── TAB 1: Metrics comparison ─────────────────────────────────
     with tab1:
-        st.dataframe(
-            summary.drop(columns=["is_best"], errors="ignore"),
-            use_container_width=True, height=320,
-        )
-        st.markdown("---")
-        fig, _ = plot_model_comparison(summary)
-        st.pyplot(fig, use_container_width=True)
-        plt.close(fig)
+        with st.container(key="tarjeta_error"):
+            ui.titulo("modelos", "Error de cada modelo por producto")
+            ui.nota("RMSE en la prueba: menos es mejor. El ganador va en rosa.")
+            for i, prod in enumerate(sorted(summary["product"].unique())):
+                if i % 2 == 0:
+                    columnas = st.columns(2, gap="large")
+                with columnas[i % 2]:
+                    st.markdown(f"**{ui.nombre(prod)}**")
+                    grafica(viz.plot_model_comparison(summary, prod))
 
-        st.subheader("🏆 Veredicto por producto")
-        best_rows = (
-            summary[summary["is_best"]] if "is_best" in summary.columns
-            else summary.loc[summary.groupby("product")["test_RMSE"].idxmin()]
-        )
-        lgbm_wins = (best_rows["model"] == "LightGBM").sum()
-        lr_wins   = (best_rows["model"] == "LinearRegression").sum()
+        with st.container(key="tarjeta_veredicto"):
+            ui.titulo("helado", "Veredicto por producto")
+            best_rows = (
+                summary[summary["is_best"]] if "is_best" in summary.columns
+                else summary.loc[summary.groupby("product")["test_RMSE"].idxmin()]
+            )
+            lgbm_wins = (best_rows["model"] == "LightGBM").sum()
+            lr_wins   = (best_rows["model"] == "LinearRegression").sum()
 
-        c1, c2 = st.columns(2)
-        c1.metric("⚡ Victorias LightGBM",        lgbm_wins)
-        c2.metric("📏 Victorias Regresión Lineal", lr_wins)
+            c1, c2 = st.columns(2)
+            c1.metric("Victorias LightGBM",        lgbm_wins)
+            c2.metric("Victorias Regresión Lineal", lr_wins)
 
-        if lr_wins > 0:
-            st.warning(f"⚠️ La regresión lineal ganó en {lr_wins} producto(s). Considera agregar más features o más datos históricos para que LightGBM pueda aprender mejor.")
+            if lr_wins > 0:
+                ui.nota(f"La regresión lineal ganó en {lr_wins} producto(s). Considera agregar más features o más datos históricos para que LightGBM pueda aprender mejor.")
 
-        for _, row in best_rows.iterrows():
-            is_lgbm = row["model"] == "LightGBM"
-            col_cls = "metric-card-green" if is_lgbm else "metric-card-yellow"
-            icon    = "⚡" if is_lgbm else "⚠️"
-            st.markdown(
-                f'<div class="metric-card {col_cls}">'
-                f'<b>{row["product"]}</b> → {row["model"]} | '
-                f'RMSE={row["test_RMSE"]:.2f} | MAE={row["test_MAE"]:.2f} | R²={row["test_R2"]:.3f} | {icon}'
-                f'</div>',
-                unsafe_allow_html=True,
+            for _, row in best_rows.iterrows():
+                is_lgbm = row["model"] == "LightGBM"
+                ui.veredicto(
+                    ui.nombre(row["product"]), row["model"],
+                    f'RMSE={row["test_RMSE"]:.2f} | MAE={row["test_MAE"]:.2f} | R²={row["test_R2"]:.3f}',
+                    destacado=is_lgbm,
+                )
+
+        with st.expander("Ver tabla de métricas", icon=":material/table:"):
+            st.dataframe(
+                summary.drop(columns=["is_best"], errors="ignore"),
+                height=320, hide_index=True,
             )
 
     # ── TAB 2: Feature importance & what LightGBM learned ────────
@@ -401,7 +569,7 @@ def page_model_comparison(summary: pd.DataFrame, df_ml: pd.DataFrame | None = No
             num_features, cat_features = get_feature_lists(df_ml)
             products = sorted(summary["product"].unique())
 
-            sel_prod = st.selectbox("Producto para análisis", products, key="fi_prod")
+            sel_prod = st.selectbox("Producto para análisis", products, key="fi_prod", format_func=ui.nombre)
             pipe = load_pipeline(sel_prod, ARTIFACTS)
 
             if pipe is None:
@@ -438,44 +606,33 @@ def page_model_comparison(summary: pd.DataFrame, df_ml: pd.DataFrame | None = No
                         .sort_values("importance", ascending=True)
                     )
 
-                    fig, ax = plt.subplots(figsize=(8, max(4, len(imp_df) * 0.45)))
-                    colors = ["#2563EB" if imp_df["feature"].iloc[i] == "unit_price_mean"
-                              else "#16A34A" if imp_df["importance"].iloc[i] == imp_df["importance"].max()
-                              else "#94A3B8" for i in range(len(imp_df))]
-                    ax.barh(imp_df["feature"], imp_df["importance"], color=colors)
-                    ax.set_xlabel("Importancia (splits en todos los árboles)")
-                    ax.set_title(f"Importancia de features — {sel_prod} (LightGBM)")
-                    # Annotate the price bar
-                    price_row = imp_df[imp_df["feature"] == "unit_price_mean"]
-                    if not price_row.empty:
-                        pct = price_row["importance"].iloc[0] / imp_df["importance"].sum() * 100
-                        ax.set_xlabel(f"Importancia — el precio explica el {pct:.0f}% de las decisiones")
-                    fig.tight_layout()
-                    st.pyplot(fig, use_container_width=True)
-                    plt.close(fig)
+                    with st.container(key="tarjeta_importancia"):
+                        ui.titulo("modelos", f"Qué pesa más en {ui.nombre(sel_prod).lower()}")
+                        price_row = imp_df[imp_df["feature"] == "unit_price_mean"]
+                        if not price_row.empty:
+                            pct = price_row["importance"].iloc[0] / imp_df["importance"].sum() * 100
+                            ui.nota(f"El precio explica el {pct:.0f}% de las decisiones del modelo.")
+                        ui.leyenda(viz.PAPELES)
+                        grafica(viz.plot_importance(imp_df))
 
                     st.markdown("""
                     **Cómo leer este gráfico:**
-                    - 🔵 **`unit_price_mean`** — cuánto pesa el precio en las predicciones
-                    - 🟢 **Feature más importante** — el mayor driver de demanda
+                    - **`unit_price_mean`** (rosa): cuánto pesa el precio en las predicciones
+                    - **La que más pesa** (amarillo): el mayor driver de demanda
                     - Si el precio NO está entre los top 3, el modelo encontró que otros factores
                       (temperatura, quincena, historial) importan más que el precio mismo
                     """)
 
                 else:
-                    st.info(f"El mejor modelo para {sel_prod} es Regresión Lineal — no hay importancia de features de árbol. Ve a la pestaña de comparación para ver por qué.")
+                    st.info(f"El mejor modelo para {ui.nombre(sel_prod).lower()} es Regresión Lineal: no hay importancia de features de árbol. Ve a la pestaña de comparación para ver por qué.")
 
                 # Partial dependence: price effect holding others constant
-                st.markdown("---")
-                st.subheader(f"📐 Efecto parcial del precio — {sel_prod}")
-                st.markdown("Cómo cambia la demanda predicha al variar **solo el precio**, manteniendo todo lo demás constante en su mediana.")
+                parciales = []
 
                 from src.optimizer import build_price_grid_X
                 zones = sorted(df_ml["zone"].dropna().unique())
 
-                fig2, ax2 = plt.subplots(figsize=(9, 4))
-                colors_z = ["#2563EB", "#16A34A", "#DC2626", "#D97706"]
-                for i, z in enumerate(zones):
+                for z in zones:
                     prod_prices = df_ml.loc[df_ml["product_code"] == sel_prod, "unit_price_mean"].dropna()
                     if prod_prices.empty:
                         continue
@@ -483,17 +640,15 @@ def page_model_comparison(summary: pd.DataFrame, df_ml: pd.DataFrame | None = No
                     try:
                         Xg     = build_price_grid_X(df_ml, sel_prod, z, p_grid, num_features, cat_features)
                         q_pred = np.clip(pipe.predict(Xg), 0, None)
-                        ax2.plot(p_grid, q_pred, label=z, color=colors_z[i % len(colors_z)], lw=2)
+                        parciales.append(pd.DataFrame({"precio": p_grid, "unidades": q_pred, "zona": z}))
                     except Exception:
                         pass
-                ax2.set_xlabel("Precio ($)")
-                ax2.set_ylabel("Demanda estimada (unidades/semana)")
-                ax2.set_title(f"Curva de demanda parcial por zona — {sel_prod}")
-                ax2.legend(); ax2.grid(alpha=0.2)
-                fig2.tight_layout()
-                st.pyplot(fig2, use_container_width=True)
-                plt.close(fig2)
-                st.caption("Las curvas distintas por zona muestran que LightGBM aprendió elasticidades diferentes para cada mercado.")
+                if parciales:
+                    with st.container(key="tarjeta_parcial"):
+                        ui.titulo("precio", "Demanda por semana según el precio")
+                        ui.nota("Cómo cambia la demanda predicha al variar solo el precio, manteniendo todo lo demás constante en su mediana.")
+                        grafica(viz.plot_partial(pd.concat(parciales)))
+                        ui.nota("Las curvas distintas por zona muestran que el modelo aprendió niveles de demanda diferentes para cada mercado.")
 
     # ── TAB 3: Linear vs LightGBM visual comparison ───────────────
     with tab3:
@@ -514,7 +669,7 @@ def page_model_comparison(summary: pd.DataFrame, df_ml: pd.DataFrame | None = No
 
             num_features, cat_features = get_feature_lists(df_ml)
             products = sorted(summary["product"].unique())
-            sel_prod2 = st.selectbox("Producto", products, key="lr_prod")
+            sel_prod2 = st.selectbox("Producto", products, key="lr_prod", format_func=ui.nombre)
 
             sub = df_ml[df_ml["product_code"] == sel_prod2].sort_values("date").reset_index(drop=True)
             if len(sub) < 20:
@@ -561,38 +716,21 @@ def page_model_comparison(summary: pd.DataFrame, df_ml: pd.DataFrame | None = No
                           delta=f"{r2_lr - r2_best:+.3f} vs LightGBM", delta_color="inverse")
 
                 # Prediction vs actual plot
-                fig, axes = plt.subplots(2, 1, figsize=(13, 7), sharex=True)
-
-                axes[0].plot(dates_test, y_test,      color="gray",    lw=1.5, label="Real",         alpha=0.8)
-                axes[0].plot(dates_test, y_pred_best, color="#2563EB", lw=1.8, label="LightGBM",     alpha=0.9)
-                axes[0].set_ylabel("Unidades/semana")
-                axes[0].set_title(f"Predicción en test set — {sel_prod2}")
-                axes[0].legend(); axes[0].grid(alpha=0.2)
-
-                axes[1].plot(dates_test, y_test,    color="gray",    lw=1.5, label="Real",         alpha=0.8)
-                axes[1].plot(dates_test, y_pred_lr, color="#DC2626", lw=1.8, label="Lineal",        alpha=0.9)
-                axes[1].set_ylabel("Unidades/semana")
-                axes[1].set_title("Regresión Lineal — ¿captura los picos?")
-                axes[1].legend(); axes[1].grid(alpha=0.2)
-
-                fig.tight_layout()
-                st.pyplot(fig, use_container_width=True)
-                plt.close(fig)
+                with st.container(key="tarjeta_ajuste_ml"):
+                    ui.titulo("ventas", "LightGBM contra las ventas reales")
+                    grafica(viz.plot_fit(dates_test, y_test, y_pred_best, "LightGBM", viz.TONO))
+                with st.container(key="tarjeta_ajuste_lr"):
+                    ui.titulo("ventas", "Regresión lineal: ¿captura los picos?")
+                    grafica(viz.plot_fit(dates_test, y_test, y_pred_lr, "Lineal", "#5CC8FF"))
 
                 # Residuals
-                st.subheader("📐 Residuales (error = real − predicho)")
-                fig2, ax = plt.subplots(figsize=(13, 3))
-                ax.axhline(0, color="black", lw=0.8)
-                ax.fill_between(range(len(y_test)), y_test - y_pred_best,
-                                alpha=0.5, color="#2563EB", label=f"LightGBM (RMSE={rmse_best:.1f})")
-                ax.fill_between(range(len(y_test)), y_test - y_pred_lr,
-                                alpha=0.4, color="#DC2626", label=f"Lineal (RMSE={rmse_lr:.1f})")
-                ax.set_xlabel("Semana (test set)"); ax.set_ylabel("Error")
-                ax.legend(); ax.grid(alpha=0.2)
-                st.pyplot(fig2, use_container_width=True)
-                plt.close(fig2)
-                st.caption("Residuales menores y más centrados en 0 = mejor modelo. Si los patrones del error son sistemáticos (siempre positivos en verano, por ejemplo), el modelo no capturó esa señal.")
-
+                with st.container(key="tarjeta_residuales"):
+                    ui.titulo("modelos", "Residuales (error = real − predicho)")
+                    grafica(viz.plot_residuals({
+                        f"LightGBM (RMSE={rmse_best:.1f})": y_test - y_pred_best,
+                        f"Lineal (RMSE={rmse_lr:.1f})":     y_test - y_pred_lr,
+                    }, [viz.TONO, "#5CC8FF"]))
+                    ui.nota("Residuales menores y más centrados en 0 = mejor modelo. Si los patrones del error son sistemáticos (siempre positivos en verano, por ejemplo), el modelo no capturó esa señal.")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -721,220 +859,52 @@ git push
 # ════════════════════════════════════════════════════════════════════════════
 #  Main router
 # ════════════════════════════════════════════════════════════════════════════
-#  PAGE: Data Explorer
-# ════════════════════════════════════════════════════════════════════════════
-def page_explorer(df_ml: pd.DataFrame) -> None:
-    st.title("🗂️ Explorador de Datos")
-    st.markdown("Filtra y explora ventas por tienda, zona, producto y período.")
-
-    # ── Sidebar filters ───────────────────────────────────────────
-    with st.sidebar:
-        st.markdown("### 🔎 Filtros")
-        all_zones    = sorted(df_ml["zone"].dropna().unique())
-        all_stores   = sorted(df_ml["store_code"].dropna().unique())
-        all_products = sorted(df_ml["product_code"].dropna().unique())
-
-        sel_zones    = st.multiselect("Zona",     all_zones,    default=all_zones)
-        sel_stores   = st.multiselect("Tienda",   all_stores,   default=all_stores)
-        sel_products = st.multiselect("Producto", all_products, default=all_products)
-
-        min_date = df_ml["date"].min().date()
-        max_date = df_ml["date"].max().date()
-        date_range = st.date_input("Período", value=(min_date, max_date),
-                                   min_value=min_date, max_value=max_date)
-
-    # ── Apply filters ─────────────────────────────────────────────
-    df = df_ml.copy()
-    if sel_zones:
-        df = df[df["zone"].isin(sel_zones)]
-    if sel_stores:
-        df = df[df["store_code"].isin(sel_stores)]
-    if sel_products:
-        df = df[df["product_code"].isin(sel_products)]
-    if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
-        df = df[(df["date"] >= pd.Timestamp(date_range[0])) &
-                (df["date"] <= pd.Timestamp(date_range[1]))]
-
-    if df.empty:
-        st.warning("No hay datos con los filtros seleccionados.")
-        return
-
-    # ── KPIs filtrados ────────────────────────────────────────────
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("💰 Revenue",        f"${df['revenue'].sum():,.0f}")
-    c2.metric("📦 Unidades",       f"{int(df['units'].sum()):,}")
-    c3.metric("💲 Precio promedio", f"${df['unit_price_mean'].mean():.2f}")
-    c4.metric("📅 Semanas",        f"{df['date'].nunique()}")
-
-    st.markdown("---")
-    tab1, tab2, tab3, tab4 = st.tabs(["📈 Series de tiempo", "📊 Comparativas", "🌡️ Temperatura", "📋 Datos crudos"])
-
-    # ── TAB 1: Time series ────────────────────────────────────────
-    with tab1:
-        st.subheader("Ventas semanales")
-        ts_group = st.selectbox("Agrupar por", ["producto", "tienda", "zona"], key="ts_group")
-        group_col = {"producto": "product_code", "tienda": "store_code", "zona": "zone"}[ts_group]
-
-        ts_data = df.groupby(["date", group_col])["units"].sum().reset_index()
-        fig, ax = plt.subplots(figsize=(13, 4))
-        for name, grp in ts_data.groupby(group_col):
-            ax.plot(grp["date"], grp["units"], label=name, lw=1.8)
-        ax.set_title("Unidades vendidas por semana")
-        ax.set_ylabel("Unidades"); ax.set_xlabel("")
-        ax.legend(fontsize=9, ncol=3); ax.grid(alpha=0.2)
-        fig.tight_layout()
-        st.pyplot(fig, use_container_width=True); plt.close(fig)
-
-        # precio promedio semanal
-        st.subheader("Precio promedio semanal")
-        price_data = df.groupby(["date", group_col])["unit_price_mean"].mean().reset_index()
-        fig2, ax2 = plt.subplots(figsize=(13, 3))
-        for name, grp in price_data.groupby(group_col):
-            ax2.plot(grp["date"], grp["unit_price_mean"], label=name, lw=1.5)
-        ax2.set_ylabel("Precio ($)"); ax2.grid(alpha=0.2); ax2.legend(fontsize=9, ncol=3)
-        fig2.tight_layout()
-        st.pyplot(fig2, use_container_width=True); plt.close(fig2)
-
-    # ── TAB 2: Comparativas ───────────────────────────────────────
-    with tab2:
-        col_a, col_b = st.columns(2)
-
-        with col_a:
-            st.subheader("Unidades por producto × zona")
-            agg = df.groupby(["product_code", "zone"])["units"].sum().reset_index()
-            fig, ax = plt.subplots(figsize=(7, 4))
-            zones_u = sorted(agg["zone"].unique())
-            prods_u = sorted(agg["product_code"].unique())
-            x       = np.arange(len(prods_u))
-            w       = 0.8 / max(len(zones_u), 1)
-            colors  = ["#2563EB", "#16A34A", "#DC2626", "#D97706"]
-            for i, z in enumerate(zones_u):
-                vals = [agg[(agg["product_code"]==p) & (agg["zone"]==z)]["units"].sum() for p in prods_u]
-                ax.bar(x + i*w, vals, w, label=z, color=colors[i % len(colors)])
-            ax.set_xticks(x + w*(len(zones_u)-1)/2)
-            ax.set_xticklabels(prods_u, rotation=30)
-            ax.set_ylabel("Unidades"); ax.legend(); ax.grid(axis="y", alpha=0.2)
-            fig.tight_layout(); st.pyplot(fig, use_container_width=True); plt.close(fig)
-
-        with col_b:
-            st.subheader("Revenue por tienda")
-            rev_store = df.groupby("store_code")["revenue"].sum().sort_values(ascending=True)
-            fig, ax = plt.subplots(figsize=(7, 4))
-            ax.barh(rev_store.index, rev_store.values, color="#2563EB")
-            ax.set_xlabel("Revenue ($)")
-            for i, v in enumerate(rev_store.values):
-                ax.text(v * 1.01, i, f"${v:,.0f}", va="center", fontsize=8)
-            fig.tight_layout(); st.pyplot(fig, use_container_width=True); plt.close(fig)
-
-        st.subheader("Día de la semana — promedio de unidades")
-        day_names = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
-        df2 = df.copy()
-        df2["dow"] = pd.to_datetime(df2["date"]).dt.weekday
-        hm_data = (
-            df2.groupby(["dow", "product_code"])["units"]
-            .mean().unstack(fill_value=0)
-            .reindex(range(7))
-        )
-        hm_data.index = day_names
-        fig, ax = plt.subplots(figsize=(10, 3))
-        import seaborn as sns
-        sns.heatmap(hm_data, annot=True, fmt=".0f", cmap="YlGnBu", ax=ax, linewidths=0.4)
-        ax.set_xlabel("Producto"); ax.set_ylabel("")
-        fig.tight_layout(); st.pyplot(fig, use_container_width=True); plt.close(fig)
-
-    # ── TAB 3: Temperatura ────────────────────────────────────────
-    with tab3:
-        if "temperatura" not in df.columns:
-            st.info("No hay columna de temperatura en los datos.")
-        else:
-            st.subheader("Relación temperatura → ventas")
-            prod_t = st.selectbox("Producto", sel_products, key="prod_temp")
-            sub_t  = df[df["product_code"] == prod_t]
-
-            fig, axes = plt.subplots(1, 2, figsize=(13, 4))
-
-            # scatter temperatura vs unidades
-            for z in sub_t["zone"].dropna().unique():
-                zd = sub_t[sub_t["zone"] == z]
-                axes[0].scatter(zd["temperatura"], zd["units"], alpha=0.4, s=20, label=z)
-            axes[0].set_xlabel("Temperatura (°C)"); axes[0].set_ylabel("Unidades vendidas")
-            axes[0].set_title(f"Temperatura vs Ventas — {prod_t}")
-            axes[0].legend(fontsize=9); axes[0].grid(alpha=0.2)
-
-            # temperatura media mensual
-            sub_t2 = sub_t.copy()
-            sub_t2["month"] = pd.to_datetime(sub_t2["date"]).dt.month
-            monthly = sub_t2.groupby("month").agg(
-                temp=("temperatura", "mean"), units=("units", "mean")
-            ).reset_index()
-            ax2 = axes[1]
-            ax2b = ax2.twinx()
-            ax2.bar(monthly["month"], monthly["units"], color="#2563EB", alpha=0.5, label="Unidades prom")
-            ax2b.plot(monthly["month"], monthly["temp"], color="#DC2626", lw=2, marker="o", label="Temp °C")
-            ax2.set_xlabel("Mes"); ax2.set_ylabel("Unidades prom", color="#2563EB")
-            ax2b.set_ylabel("Temperatura (°C)", color="#DC2626")
-            ax2.set_title(f"Estacionalidad mensual — {prod_t}")
-            ax2.set_xticks(range(1, 13))
-            ax2.set_xticklabels(["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"], rotation=30)
-            fig.tight_layout(); st.pyplot(fig, use_container_width=True); plt.close(fig)
-
-            # correlación por zona
-            st.subheader("Correlación temperatura–ventas por zona")
-            corr_rows = []
-            for z in sub_t["zone"].dropna().unique():
-                zd = sub_t[sub_t["zone"] == z]
-                if len(zd) > 5:
-                    r = zd[["temperatura", "units"]].corr().iloc[0, 1]
-                    corr_rows.append({"Zona": z, "Correlación (r)": round(r, 3),
-                                      "Interpretación": "Alta" if abs(r) > 0.5 else "Moderada" if abs(r) > 0.3 else "Baja"})
-            if corr_rows:
-                st.dataframe(pd.DataFrame(corr_rows), use_container_width=True, hide_index=True)
-
-    # ── TAB 4: Raw data ───────────────────────────────────────────
-    with tab4:
-        st.subheader(f"Datos filtrados — {len(df):,} registros semanales")
-        st.dataframe(
-            df.sort_values("date", ascending=False).reset_index(drop=True),
-            use_container_width=True, height=400,
-        )
-        csv = df.to_csv(index=False).encode("utf-8")
-        st.download_button("⬇️ Descargar CSV", csv, "datos_filtrados.csv", "text/csv")
+def precio() -> None:
+    df_ml = get_df_ml()
+    if df_ml is None:
+        st.warning("No hay datos cargados. Ejecuta el pipeline primero.")
+    else:
+        page_optimizer(df_ml)
 
 
-# ════════════════════════════════════════════════════════════════════════════
-def main() -> None:
-    page = sidebar()
+def resumen() -> None:
+    df_ml = get_df_ml()
+    if df_ml is None:
+        st.warning("No se encontraron datos. Coloca tus archivos `sales_*.xlsx` en la carpeta `data/` y ejecuta el pipeline.")
+    else:
+        page_dashboard(df_ml, get_opt_df())
 
-    df_ml   = get_df_ml()
-    opt_df  = get_opt_df()
+
+def ventas() -> None:
+    df_ml = get_df_ml()
+    if df_ml is None:
+        st.warning("No hay datos cargados. Ejecuta el pipeline primero.")
+    else:
+        page_explorer(df_ml)
+
+
+def modelos() -> None:
     summary = get_summary()
+    if summary is None:
+        st.warning("No hay resultados de modelos. Ejecuta el pipeline primero.")
+    else:
+        page_model_comparison(summary, get_df_ml())
 
-    if page == "🏠 Dashboard":
-        if df_ml is None:
-            st.warning("No se encontraron datos. Coloca tus archivos `sales_*.xlsx` en la carpeta `data/` y ejecuta el pipeline.")
-        else:
-            page_dashboard(df_ml, opt_df)
 
-    elif page == "🔍 Optimizador de Precio":
-        if df_ml is None:
-            st.warning("No hay datos cargados. Ejecuta el pipeline primero.")
-        else:
-            page_optimizer(df_ml)
-
-    elif page == "🗂️ Explorador de Datos":
-        if df_ml is None:
-            st.warning("No hay datos cargados. Ejecuta el pipeline primero.")
-        else:
-            page_explorer(df_ml)
-
-    elif page == "📊 Comparación de Modelos":
-        if summary is None:
-            st.warning("No hay resultados de modelos. Ejecuta el pipeline primero.")
-        else:
-            page_model_comparison(summary, df_ml)
-
-    #elif page == "⚙️ Metodología":
-        #page_metodologia()
+def main() -> None:
+    ui.cargar_estilo()
+    paginas = [
+        st.Page(precio,  title="Precio",  icon=":material/sell:", default=True),
+        st.Page(resumen, title="Resumen", icon=":material/dashboard:"),
+        st.Page(ventas,  title="Ventas",  icon=":material/show_chart:"),
+        st.Page(modelos, title="Modelos", icon=":material/account_tree:"),
+    ]
+    pagina = st.navigation(paginas, position="top")
+    with st.container(key="menu_movil", horizontal=True, gap="xxsmall"):
+        for p in paginas:
+            st.page_link(p, icon=None, width="content")
+    pagina.run()
+    ui.pie()
 
 
 if __name__ == "__main__":
