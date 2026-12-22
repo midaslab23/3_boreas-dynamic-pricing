@@ -179,9 +179,16 @@ def page_optimizer(df_ml: pd.DataFrame) -> None:
                           type="primary", on_click=usar, args=(opt["optimal_price"],))
                 st.button(f"Precio actual: ${current_mean:.2f}", on_click=usar, args=(current_mean,))
         with col_cono:
-            lleno = valor / opt["max_objective"] if opt["max_objective"] > 0 else 0.0
+            # Vacío es el peor precio del rango y lleno el mejor; el texto dice cuánto se pierde de verdad.
+            parte = valor / opt["max_objective"] if opt["max_objective"] > 0 else 0.0
+            peor  = float(np.nanmin(opt["objective_curve"]))
+            tramo = opt["max_objective"] - peor
+            lleno = (valor - peor) / tramo if tramo > 0 else 1.0
             antes = st.session_state.get("cono_antes", 0.0)
-            ui.cono(lleno, f"{int(min(1.0, max(0.0, lleno)) * 100 + 1e-6)}% de {'la ganancia' if objetivo == 'Ganancia' else 'el ingreso'} posible", antes)
+            falta = max(0.0, 1 - parte) * 100
+            pie = ("Estás en el mejor precio" if falta < 0.5 else
+                   f"Dejas de ganar {falta:.0f}% frente al mejor precio" if parte > 0 else "Con este precio pierdes dinero")
+            ui.cono(lleno, pie, antes, "Lleno es el mejor precio del rango, no el más alto. Vacío, el peor.")
             st.session_state["cono_antes"] = lleno
 
         # ── Interpretation ────────────────────────────────────────

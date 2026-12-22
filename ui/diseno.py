@@ -68,11 +68,12 @@ def titulo(icono: str, texto: str) -> None:
     )
 
 
-def cono(proporcion: float, pie: str, desde: float = 0.0) -> None:
+def cono(proporcion: float, pie: str, desde: float = 0.0, ayuda: str = "") -> None:
     """Cono que se llena según `proporcion` (0 a 1), animado a partir de `desde`."""
     lleno = min(1.0, max(0.0, proporcion))
-    alto, inicio = 156 * lleno, 156 * min(1.0, max(0.0, desde))
-    y = 190 - alto
+    # El recorrido pasa de los bordes para que la onda no deje huecos: 0 es vacío y 1, a tope.
+    alto, inicio = 176 * lleno, 176 * min(1.0, max(0.0, desde))
+    y = 200 - alto
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 10 260 350" width="260" height="350" fill="none" stroke-linecap="round" stroke-linejoin="round">
 <style>.n{{animation:s .9s cubic-bezier(.2,.8,.3,1) both}}@keyframes s{{from{{transform:translateY({alto - inicio:.1f}px)}}}}@media (prefers-reduced-motion:reduce){{.n{{animation:none}}}}</style>
 <defs><clipPath id="h"><path d="{_HELADO}"/></clipPath><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="34" x2="0" y2="190"><stop offset="0" stop-color="#FFB0E0"/><stop offset="1" stop-color="#FF6AC6"/></linearGradient>
@@ -82,7 +83,8 @@ def cono(proporcion: float, pie: str, desde: float = 0.0) -> None:
 <g stroke="#FF6AC6" stroke-width="4.5"><path d="{_HELADO}"/><path d="M58 190L130 344L202 190 M84 190L148 304 M130 190L166 266 M176 190L112 304 M130 190L94 266"/></g></svg>"""
     st.html(
         f'<div class="b-cono"><img src="{_imagen(svg)}" alt="{escape(pie)}">'
-        f'<div class="b-nota" style="margin: 6px auto 0">{escape(pie)}</div></div>'
+        f'<div class="b-nota" style="margin: 6px auto 0">{escape(pie)}</div>'
+        + (f'<div class="b-nota" style="margin: 4px auto 0; font-size: 14px">{escape(ayuda)}</div>' if ayuda else "") + "</div>"
     )
 
 
